@@ -1,17 +1,18 @@
 import logging
 import os
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+)
 from telegram.ext import (
     Application, CommandHandler, MessageHandler,
     CallbackQueryHandler, ConversationHandler, filters, ContextTypes
 )
 from telegram.constants import ParseMode
-from dotenv import load_dotenv
 
-from spoonacular_client import SpoonacularClient
-from claude_client import ClaudeClient
-
-load_dotenv()
+import group_chat
+from clients import claude, spoonacular
+from formatting import format_recipe
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -21,9 +22,6 @@ logger = logging.getLogger(__name__)
 
 # Conversation states
 CHOOSING_MODE, WAITING_INPUT, SHOWING_RECIPES = range(3)
-
-spoonacular = SpoonacularClient(os.getenv("SPOONACULAR_API_KEY"))
-claude = ClaudeClient(os.getenv("ANTHROPIC_API_KEY"))
 
 
 def main_menu_keyboard():
@@ -254,33 +252,24 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return SHOWING_RECIPES
 
 
-def format_recipe(recipe: dict) -> str:
-    import re
-    title = recipe.get("title", "Без назви")
-    ready_in = recipe.get("readyInMinutes", "?")
-    servings = recipe.get("servings", "?")
-    source = recipe.get("sourceUrl", "")
-
-    ingredients = recipe.get("extendedIngredients", [])
-    ing_lines = [f"• {i.get('original', '')}" for i in ingredients[:20]]
-    ing_text = "\n".join(ing_lines) if ing_lines else "_немає даних_"
-
-    instructions_raw = recipe.get("instructions", "") or ""
-    instructions_clean = re.sub(r"<[^>]+>", "", instructions_raw).strip()
-    if len(instructions_clean) > 1500:
-        instructions_clean = instructions_clean[:1500] + "…"
-    if not instructions_clean:
-        instructions_clean = "_інструкції недоступні_"
-
-    text = (
-        f"🍽 *{title}*\n\n"
-        f"⏱ Час: {ready_in} хв  |  👥 Порцій: {servings}\n\n"
-        f"*Інгредієнти:*\n{ing_text}\n\n"
-        f"*Приготування:*\n{instructions_clean}\n"
+async def post_init(app: Application):
+    """Різні набори команд для приватних та групових чатів."""
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "головне меню"),
+            BotCommand("help", "довідка"),
+        ],
+        scope=BotCommandScopeAllPrivateChats(),
     )
-    if source:
-        text += f"\n[📎 Повний рецепт]({source})"
-    return text
+    await app.bot.set_my_commands(
+        [
+            BotCommand("ask", "запитати AI-шефа"),
+            BotCommand("recipe", "знайти рецепт за назвою"),
+            BotCommand("find", "знайти рецепт за інгредієнтами"),
+            BotCommand("help", "довідка"),
+        ],
+        scope=BotCommandScopeAllGroupChats(),
+    )
 
 
 def main():
@@ -288,23 +277,40 @@ def main():
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN не задано в .env")
 
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(post_init).build()
 
+    private = filters.ChatType.PRIVATE
+    groups = filters.ChatType.GROUPS
+
+    # Покроковий майстер — лише в приватному чаті
     conv = ConversationHandler(
-        entry_points=[CommandHandler("start", start)],
+        entry_points=[CommandHandler("start", start, filters=private)],
         states={
             CHOOSING_MODE: [CallbackQueryHandler(button_handler)],
             WAITING_INPUT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text),
+                MessageHandler(private & filters.TEXT & ~filters.COMMAND, handle_text),
                 CallbackQueryHandler(button_handler),
             ],
             SHOWING_RECIPES: [CallbackQueryHandler(button_handler)],
         },
-        fallbacks=[CommandHandler("start", start)],
+        fallbacks=[CommandHandler("start", start, filters=private)],
     )
-
     app.add_handler(conv)
-    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("help", help_command, filters=private))
+
+    # Групові чати
+    app.add_handler(CommandHandler("help", group_chat.group_help, filters=groups))
+    app.add_handler(CommandHandler("start", group_chat.group_help, filters=groups))
+    app.add_handler(CommandHandler(["ask", "chef"], group_chat.ask_command, filters=groups))
+    app.add_handler(CommandHandler("recipe", group_chat.recipe_command, filters=groups))
+    app.add_handler(CommandHandler("find", group_chat.find_command, filters=groups))
+    app.add_handler(CallbackQueryHandler(group_chat.recipe_callback, pattern=r"^g_recipe_\d+$"))
+    app.add_handler(MessageHandler(
+        groups & filters.TEXT & ~filters.COMMAND, group_chat.handle_group_message
+    ))
+    app.add_handler(MessageHandler(
+        filters.StatusUpdate.NEW_CHAT_MEMBERS, group_chat.on_added_to_group
+    ))
 
     logger.info("Бот запущено!")
     app.run_polling(allowed_updates=Update.ALL_TYPES)

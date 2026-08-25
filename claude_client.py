@@ -27,6 +27,16 @@ SYSTEM_PROMPT_QUERY = """Ти перекладач кулінарних запи
 Якщо це назва страви - переклади назву.
 Повертай ТІЛЬКИ англійський переклад, без пояснень та коментарів."""
 
+SYSTEM_PROMPT_GROUP = """Ти дружній досвідчений шеф-кухар, якого запросили до групового чату.
+Учасники спілкуються між собою, а до тебе звертаються, коли потрібна кулінарна порада.
+Правила спілкування:
+- Відповідай виключно українською мовою.
+- Пиши коротко: 2-5 речень або стислий список. Це спільний чат, довгі лекції тут недоречні.
+- Звертайся до автора питання на ім'я, якщо воно вказане перед питанням.
+- Якщо в чаті сперечаються - дай конкретну відповідь по суті, а не «залежить від смаку».
+- Якщо питання не про їжу - коротко пожартуй і поверни розмову до кулінарної теми.
+- Використовуй емодзі помірно, максимум 1-2 на повідомлення."""
+
 
 class ClaudeClient:
     def __init__(self, api_key: str):
@@ -34,6 +44,11 @@ class ClaudeClient:
         self.client = httpx.AsyncClient(timeout=30.0)
 
     async def _call(self, system: str, user: str, max_tokens: int = 1024) -> str:
+        return await self._call_messages(
+            system, [{"role": "user", "content": user}], max_tokens=max_tokens
+        )
+
+    async def _call_messages(self, system: str, messages: list, max_tokens: int = 1024) -> str:
         resp = await self.client.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -45,7 +60,7 @@ class ClaudeClient:
                 "model": "claude-sonnet-4-5",
                 "max_tokens": max_tokens,
                 "system": system,
-                "messages": [{"role": "user", "content": user}],
+                "messages": messages,
             },
         )
         if resp.status_code != 200:
@@ -59,6 +74,20 @@ class ClaudeClient:
         except Exception as e:
             logger.error(f"Claude chef error: {e}")
             return "😔 Не вдалося отримати відповідь від AI-шефа. Спробуй пізніше."
+
+    async def ask_in_group(self, question: str, history: list | None = None) -> str:
+        """Відповідь у груповому чаті з урахуванням попередніх реплік.
+
+        history — список повідомлень у форматі Anthropic API
+        ([{"role": "user"/"assistant", "content": "..."}]).
+        """
+        messages = list(history or [])
+        messages.append({"role": "user", "content": question})
+        try:
+            return await self._call_messages(SYSTEM_PROMPT_GROUP, messages, max_tokens=700)
+        except Exception as e:
+            logger.error(f"Claude group chat error: {e}")
+            return "😔 Не вдалося отримати відповідь від AI-шефа. Спробуйте пізніше."
 
     async def translate_recipe(self, text: str) -> str:
         try:
